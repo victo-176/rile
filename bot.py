@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+8171578303#!/usr/bin/env python3
 """
 RILE.COM SMS BOT – Final Fixed Version
 - /start works reliably with error handling
@@ -7932,13 +7932,72 @@ def send_otp_card_dm(chat_id, number, otp, service=None, iso=None, *, sms_text=N
     return _send_dm_card(chat_id, text, kb, fallback_text=fallback)
 
 
+def _strip_emoji(text):
+    """Remove emoji / pictographs from a plain-text string (group post is
+    emoji-free by design). Normal letters, digits and punctuation stay."""
+    s = str(text or '')
+    out = []
+    for ch in s:
+        cp = ord(ch)
+        if (0x1F000 <= cp <= 0x1FAFF or 0x2600 <= cp <= 0x27BF
+                or 0x2B00 <= cp <= 0x2BFF or 0xFE00 <= cp <= 0xFE0F
+                or 0x1F1E6 <= cp <= 0x1F1FF or cp in (0x200D, 0x20E3)):
+            continue
+        out.append(ch)
+    return re.sub(r'[ \t]{2,}', ' ', ''.join(out)).strip()
+
+
 def build_group_otp_card(number, otp, service=None, iso=None, *, sms_text=None,
-                         number_link=None, channel_link=None):
-    """Group post: masked number, copyable OTP, and optional link buttons."""
-    text, kb, _fallback = _otp_card_parts(
-        number, otp, service, iso, sms_text=sms_text, for_group=True,
-        number_link=number_link, channel_link=channel_link)
-    return text, kb
+                         number_link=None, channel_link=None, time_str=None):
+    """Group post: plain text, full number, full OTP and the full SMS body.
+
+    Deliberately no HTML, no parse_mode, no emoji and no number masking: the
+    group message is a plain readable block that renders identically on every
+    client and every bridge. Returns (plain_text, inline_keyboard_dict_or_None).
+    """
+    digits = re.sub(r'\D', '', str(number or ''))
+    full_number = ('+' + digits) if digits else str(number or '').strip()
+    otp_plain = str(otp or '').strip()
+    has_code = otp_plain.upper() not in _NO_CODE_VALUES
+    iso_v = str(iso or '').strip().upper() or 'UN'
+    svc = normalize_app_label(service, sms_text, number,
+                              extra_hints=[get_setting('default_app')])
+    when = str(time_str or '').strip() or datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+    body = html_mod.unescape(strip_html_tags(str(sms_text or ''))).strip()
+    body = _strip_emoji(body)
+
+    lines = ["OTP RECEIVED"]
+    lines.append(f"Time: {when}")
+    lines.append(f"Country: {iso_v}")
+    lines.append(f"Service: {svc}")
+    lines.append(f"Number: {full_number}")
+    if has_code:
+        lines.append(f"OTP: {otp_plain}")
+    if body:
+        lines.append("")
+        lines.append("Message:")
+        lines.append(body)
+    text = "\n".join(lines)
+
+    rows = []
+    if has_code or body:
+        payload = otp_plain if has_code else body
+        copy_label = f"Copy OTP {otp_plain}" if has_code else "Copy Message"
+        if len(copy_label) > 64:
+            copy_label = copy_label[:63].rstrip() + '…'
+        if len(payload) <= 256:
+            rows.append([{"text": copy_label, "copy_text": {"text": payload}}])
+        else:
+            rows.append([{"text": copy_label, "callback_data": _copy_cb(payload)}])
+    link_row = []
+    if number_link:
+        link_row.append({"text": "NUMBER", "url": number_link})
+    if channel_link:
+        link_row.append({"text": "CHANNEL", "url": channel_link})
+    if link_row:
+        rows.append(link_row)
+    return text, ({"inline_keyboard": rows} if rows else None)
 
 
 def _plain_kb(kb):
@@ -8020,18 +8079,46 @@ def _send_dm_card(chat_id, text, kb=None, fallback_text=None):
     return False
 
 
-def _post_otp_group_chunk(chat_id, text, markup, otp, tag):
-    """POST one chunk over the raw Bot API with the usual fallbacks.
+def split_plain_message(text, limit=TELEGRAM_TEXT_LIMIT):
+    """Split a PLAIN-text message into chunks that each fit Telegram's limit.
 
-    Tries the given keyboard, then the same keyboard with copy buttons as
-    `copy_<otp>` callbacks; on a parse error it retries the plain text with
-    tags stripped. Returns (ok, retry_after, message_id).
+    Plain text has no tags to balance, so this only needs to cut on a
+    newline (preferred) or a word boundary, and never mid-emoji/surrogate.
+    """
+    text = str(text or "")
+    if len(text) <= limit:
+        return [text]
+    chunks = []
+    while text:
+        if len(text) <= limit:
+            chunks.append(text)
+            break
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = text.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(text[:cut].rstrip("\n"))
+        text = text[cut:].lstrip("\n")
+    return chunks or [text]
+
+
+def _post_otp_group_chunk(chat_id, text, markup, otp, tag):
+    """POST one PLAIN-TEXT chunk over the raw Bot API.
+
+    No parse_mode: the group post is plain text, so nothing in the SMS body
+    (angle brackets, ampersands, <tg-emoji> look-alikes) can make Telegram
+    reject the message. Tries the given keyboard, then the same keyboard with
+    copy buttons as `copy_<otp>` callbacks. Returns (ok, retry_after, msg_id).
     """
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     attempts = [markup] if markup else [None]
     if markup:
-        no_copy = _kb_without_copy(markup, otp)
-        if no_copy != markup:
+        try:
+            no_copy = _kb_without_copy(markup, otp)
+        except Exception:
+            no_copy = None
+        if no_copy and no_copy != markup:
             attempts.append(no_copy)
     last_err = ""
     for mk in attempts:
@@ -8047,7 +8134,7 @@ def _post_otp_group_chunk(chat_id, text, markup, otp, tag):
                     callback = (f"copy_{payload_text}" if len(payload_text.encode()) <= 59
                                 else _copy_cb(payload_text))
                     fallback_row[button_index]["callback_data"] = callback
-        payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+        payload = {"chat_id": chat_id, "text": text}
         if mk:
             payload["reply_markup"] = json.dumps(mk)
         status, body = _tg_post(url, payload)
@@ -8059,24 +8146,12 @@ def _post_otp_group_chunk(chat_id, text, markup, otp, tag):
             last_err = body
             continue
         last_err = f"HTTP {status} - {body[:300]}"
-        low = body.lower()
-        if "parse" in low or "html" in low or "entity" in low:
-            # Hostile SMS HTML: drop parse_mode and the tags, keep the
-            # keyboard — and never publish the raw <tg-emoji> tags.
-            payload2 = {"chat_id": chat_id, "text": strip_html_tags(text),
-                        "reply_markup": json.dumps(mk) if mk else None}
-            status2, body2 = _tg_post(url, payload2)
-            if status2 == 200:
-                return True, 0, _tg_msg_id(body2)
-            if status2 == 429:
-                return False, _retry_after(body2), 0
-            last_err = f"HTTP {status2} - {body2[:300]}"
     logger.error("[%s] OTP post failed to %s: %s", tag, chat_id, last_err)
     return False, 0, 0
 
 
 def post_otp_group(chat_id, text, kb, otp="", tag="GROUP"):
-    """Post one OTP-group message over the raw Bot API with fallbacks.
+    """Post one plain-text OTP-group message over the raw Bot API.
 
     Messages longer than Telegram's 4096-char limit are split into chunks;
     each chunk is retried up to CHUNK_MAX_ATTEMPTS times (2s apart) and the
@@ -8084,11 +8159,9 @@ def post_otp_group(chat_id, text, kb, otp="", tag="GROUP"):
     retry_after > 0 means HTTP 429, already computed for the caller to sleep
     out.
     """
-    # This posts through the raw Bot API, so it never reaches the send_message
-    # wrapper that upgrades emoji elsewhere. Premiumize here as well, otherwise
-    # the OTP groups get plain unicode while every other message is premium.
-    text = premiumize(text)
-    chunks = split_html_message(text)
+    # Plain text on purpose: no premiumize(), no HTML parse_mode, no emoji.
+    text = str(text or "")
+    chunks = split_plain_message(text)
     total = len(chunks)
     if total > 1:
         logger.info("[%s] %d-char message split into %d chunks for %s",
@@ -8126,18 +8199,16 @@ def post_otp_group(chat_id, text, kb, otp="", tag="GROUP"):
 def send_to_telegram_group(text, otp_code, number, kb=None):
     """Post one OTP-group message to every configured group.
 
-    `kb` is the reference-format keyboard from build_otp_group_message();
-    without it a plain copy/bot-link fallback keyboard is built.
+    `kb` is the plain keyboard from build_group_otp_card(); without it a
+    plain copy/bot-link fallback keyboard is built. The message body is
+    plain text (no HTML, no emoji, no masking).
     """
     bot_link = get_setting('bot_link') or 'https://rile.com'
     if not kb:
         kb = {"inline_keyboard": [[
-            {"text": "⧉ Copy OTP", "copy_text": {"text": str(otp_code)}}],
+            {"text": "Copy OTP", "copy_text": {"text": str(otp_code)}}],
             [{"text": "BOT LINK", "url": bot_link}]]}
-    # This posts through the raw Bot API, so it never reaches the send_message
-    # wrapper that upgrades emoji elsewhere. Premiumize here as well, otherwise
-    # the OTP groups get plain unicode while every other message is premium.
-    text = premiumize(text)
+    text = str(text or '')
     chat_ids = json.loads(get_setting('otp_groups') or '[]')
     if not chat_ids:
         chat_ids = ['-1004435037471']
